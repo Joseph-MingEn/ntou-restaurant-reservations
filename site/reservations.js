@@ -35,6 +35,12 @@ const seatingOptions = [...configurations.values()].map(group => ({
   first.ids.join(',').localeCompare(second.ids.join(','))
 );
 
+export function findSeating(party, occupied, tableType) {
+  return seatingOptions.find(option => option.capacity >= party &&
+    (!tableType || option.ids.length === 1 && option.capacity === tableType) &&
+    option.ids.every(id => !occupied.has(id)));
+}
+
 export function createBookingNumber(records) {
   const first = 100_000;
   const count = 900_000;
@@ -115,7 +121,7 @@ export function createBooking(records, request, { now = new Date(), id, owner = 
   if (contact.length > 100 || (!phone && !email)) throw new Error('請輸入有效的電話或 Email。');
   if (!availability.open) throw new Error('已過訂位截止時間（入座前 30 分鐘）。');
   const occupied = new Set(availability.tables.filter(table => table.occupied).map(table => table.id));
-  const option = seatingOptions.find(item => item.capacity >= party && item.ids.every(id => !occupied.has(id)));
+  const option = findSeating(party, occupied);
   if (!option) throw new Error('此時段沒有足夠的相鄰空桌，請改選時段。');
   const booking = { id, date, time, party, name, contact, tableId: option.ids[0], owner };
   if (option.ids.length > 1) booking.tableIds = option.ids.slice();

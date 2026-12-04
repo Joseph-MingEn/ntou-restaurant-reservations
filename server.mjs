@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { handleLineMessage } from './site/line.js?v=21';
 import { cancelBooking, createBookingNumber, getService, setArrival } from './site/reservations.js?v=8';
+import { CourseBooking } from './site/course.js';
 
 import { createGmailSender, reminderRecipient } from './gmail.mjs';
 import { deliverReminders } from './reminders.mjs';
@@ -85,19 +86,104 @@ async function replyToMessagingApi(token, message, accessToken) {
   if (!result.ok) throw new HttpError(502, 'LINE 回覆服務暫時無法使用。');
 }
 
+async function pushToMessagingApi(notification, accessToken) {
+  const response = await fetch('https://api.line.me/v2/bot/message/push', {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json',
+      'X-Line-Retry-Key': notification.id,
+    },
+    body: JSON.stringify({
+      to: notification.owner.slice('line:'.length),
+      messages: [{ type: 'text', text: notification.text }],
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (response.ok || (response.status === 409 && response.headers.has('x-line-accepted-request-id'))) {
+    return 'sent';
+  }
+  return response.status >= 500 || response.status === 429 ? 'pending' : 'failed';
+}
+
 export function createServer({
   dataFile = resolve('data/reservations.json'), adminKey = process.env.ADMIN_KEY,
   lineSecret = process.env.LINE_CHANNEL_SECRET, accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN,
   clock = () => new Date(),
   sendReminder, reminderIntervalMs = 60_000,
+  courseDataFile,
+  pushCourse = accessToken && (notification => pushToMessagingApi(notification, accessToken)),
   replyToLine = accessToken && ((token, message) => replyToMessagingApi(token, message, accessToken)),
 } = {}) {
-  let state = loadState(dataFile);
+  if (courseDataFile && resolve(courseDataFile) === resolve(dataFile)) {
+    throw new Error('課程資料檔與原版資料檔必須分開。');
+  }
+  let state = courseDataFile ? undefined : loadState(dataFile);
+  let course = courseDataFile ? new CourseBooking(loadState(courseDataFile), clock) : undefined;
   const sending = new Set();
+  let pushing = false;
 
   function commit(next) {
     persist(dataFile, next);
     state = next;
+  }
+
+  function commitCourse() {
+    try {
+      persist(courseDataFile, course.data);
+    } catch (error) {
+      course = new CourseBooking(loadState(courseDataFile), clock);
+      throw error;
+    }
+  }
+
+  async function flushCourse() {
+    if (pushing || !pushCourse) return;
+    pushing = true;
+    try {
+      for (const notification of course.pendingNotifications()) {
+        let result = 'skipped';
+        if (+clock() - notification.createdAt < 24 * 60 * 60_000 && course.canDeliver(notification)) {
+          try {
+            result = await pushCourse(notification);
+          } catch {
+            continue;
+          }
+        }
+        if (result === 'pending') continue;
+        course.recordDelivery(notification.id, result);
+        commitCourse();
+      }
+    } catch (error) {
+      console.error('課程通知狀態暫時無法保存。', error.code ?? error.name);
+    } finally {
+      pushing = false;
+    }
+  }
+
+  async function processCourseEvent(id, user, token, inbound) {
+    const events = course.data.events;
+    if (!Object.hasOwn(events, id)) {
+      const now = +clock();
+      for (const [key, event] of Object.entries(events)) {
+        if (event.at <= now - EVENT_HISTORY_MS) delete events[key];
+      }
+      const message = course.handle(inbound, user);
+      Object.defineProperty(events, id, {
+        value: { at: now, message }, writable: true, enumerable: true, configurable: true,
+      });
+      commitCourse();
+    }
+    const message = course.data.events[id]?.message;
+    if (!message || sending.has(id)) return;
+    sending.add(id);
+    try {
+      await replyToLine(token, message);
+      delete course.data.events[id]?.message;
+      commitCourse();
+    } finally {
+      sending.delete(id);
+      void flushCourse();
+    }
   }
 
   async function processEvent(event) {
@@ -110,6 +196,7 @@ export function createServer({
     if (!inbound) return;
     const id = event.webhookEventId;
     const user = 'line:' + event.source.userId;
+    if (course) return processCourseEvent(id, user, event.replyToken, inbound);
     const now = clock();
     if (!Object.hasOwn(state.events, id)) {
       const next = structuredClone(state);
@@ -159,10 +246,16 @@ export function createServer({
         return;
       }
       if (method === 'GET' && staticFiles.has(pathname)) {
-        const [file, type] = staticFiles.get(pathname);
+        const [originalFile, type] = staticFiles.get(pathname);
+        const file = course && pathname === '/admin' ? 'course-admin.html' : originalFile;
         response.writeHead(200, { 'Content-Type': type }).end(
           readFileSync(new URL('./site/' + file, import.meta.url))
         );
+        return;
+      }
+      if (course && method === 'GET' && pathname === '/course-admin.js') {
+        response.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(
+          readFileSync(new URL('./site/course-admin.js', import.meta.url)));
         return;
       }
       if (method === 'GET' && pathname === '/health') return json(response, 200, { ok: true });
@@ -171,8 +264,20 @@ export function createServer({
         if (!safeEqual('Bearer ' + adminKey, request.headers.authorization)) {
           throw new HttpError(401, '業主金鑰不正確。');
         }
+        if (course && method === 'POST' && pathname === '/api/admin/clock') {
+          const { time } = parse(await readBody(request));
+          try {
+            course.setClock(time);
+          } catch (error) {
+            throw new HttpError(400, error.message);
+          }
+          commitCourse();
+          void flushCourse();
+          return json(response, 200, { ok: true });
+        }
         if (method === 'GET' && pathname === '/api/admin/service') {
           try {
+            if (course) return json(response, 200, course.service(searchParams.get('date'), searchParams.get('time')));
             const service = getService(state.bookings, searchParams.get('date'), searchParams.get('time'), clock());
             service.bookings = service.bookings.map(({ owner, ...booking }) => booking);
             return json(response, 200, service);
@@ -182,6 +287,16 @@ export function createServer({
         }
         if (method === 'POST' && pathname === '/api/admin/status') {
           const { id, status } = parse(await readBody(request));
+          if (course) {
+            try {
+              course.updateStatus(id, status);
+            } catch (error) {
+              throw new HttpError(400, error.message);
+            }
+            commitCourse();
+            void flushCourse();
+            return json(response, 200, { ok: true });
+          }
           const next = structuredClone(state);
           try {
             if (status === 'cancelled') cancelBooking(next.bookings, id);
@@ -213,7 +328,22 @@ export function createServer({
     }
   });
 
-  if (sendReminder) {
+  if (course) {
+    let timer;
+    const tick = () => {
+      try {
+        if (course.tick()) commitCourse();
+        void flushCourse();
+      } catch (error) {
+        console.error('課程排程暫時無法保存。', error.code ?? error.name);
+      }
+    };
+    server.on('listening', () => {
+      timer = setInterval(tick, reminderIntervalMs).unref();
+      tick();
+    });
+    server.on('close', () => clearInterval(timer));
+  } else if (sendReminder) {
     let timer;
     let running = false;
     const tick = async () => {
@@ -264,7 +394,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       console.error(error.message);
     }
   }
-  const privateServer = createServer({ sendReminder });
+  const courseDataFile = process.env.COURSE_MODE === '1'
+    ? resolve(process.env.COURSE_DATA_FILE ?? 'data/course-reservations.json') : undefined;
+  const privateServer = createServer({ sendReminder, courseDataFile });
   if (process.env.LINE_WEBHOOK_PORT) {
     createWebhookListener(privateServer).listen(Number(process.env.LINE_WEBHOOK_PORT), '127.0.0.1');
   }
